@@ -14,6 +14,11 @@ const ZONES = {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function missingBluetoothObject(error) {
+  return error?.type === 'org.freedesktop.DBus.Error.UnknownObject' ||
+    /(?:UnknownObject|(?:WriteValue|GattCharacteristic).*(?:doesn't exist|does not exist|not found))/i.test(error?.message || '');
+}
+
 class BluetoothOperationTimeoutError extends Error {
   constructor(operation, timeoutMs) {
     super(`${operation} timed out after ${timeoutMs}ms`);
@@ -219,7 +224,7 @@ export class SleepysBedController {
         );
       }
 
-      await this.cleanupConnection({ forgetDevice: true });
+      await this.cleanupConnection();
     }
 
     if (this.connectPromise) {
@@ -231,7 +236,7 @@ export class SleepysBedController {
         await this.connectOnce();
       } catch (error) {
         this.connected = false;
-        await this.cleanupConnection({ forgetDevice: true });
+        await this.cleanupConnection({ forgetDevice: missingBluetoothObject(error) });
         throw error;
       }
     })();
@@ -281,10 +286,16 @@ export class SleepysBedController {
         deviceCount = ids.length;
 
         for (const id of ids) {
-          const device = await this.runBluetoothOperation(
-            () => adapter.getDevice(id),
-            'Bluetooth device lookup',
-          );
+          let device;
+          try {
+            device = await this.runBluetoothOperation(
+              () => adapter.getDevice(id),
+              'Bluetooth device lookup',
+            );
+          } catch (error) {
+            if (error.message === 'Device not found' || missingBluetoothObject(error)) continue;
+            throw error;
+          }
 
           let name = '';
           try {
@@ -334,6 +345,16 @@ export class SleepysBedController {
       // Keep default name.
     }
 
+    let linkLost = false;
+    device.once('disconnect', () => {
+      linkLost = true;
+      if (!this.connected || this.device !== device || this.stopping) return;
+      this.log.debug('Bed disconnected; scheduling Bluetooth recovery.');
+      // Cleanup clears the active device before issuing Disconnect itself.
+      void this.cleanupConnection().finally(() => this.scheduleReconnect())
+        .catch((error) => this.log.warn(`Bluetooth cleanup failed: ${error.message}`));
+    });
+
     this.log.debug(`Connecting to ${name}...`);
 
     await this.runBluetoothOperation(
@@ -381,6 +402,7 @@ export class SleepysBedController {
       'Bluetooth notification setup',
     );
 
+    if (linkLost || this.stopping) throw new Error('Bed disconnected during setup');
     this.connected = true;
     this.reconnectFailures = 0;
 
@@ -435,8 +457,6 @@ export class SleepysBedController {
       this.removeGattListeners(gatt);
 
       if (device) {
-        let disconnectFailed = false;
-
         try {
           await this.runBluetoothOperation(
             () => device.disconnect(),
@@ -444,12 +464,12 @@ export class SleepysBedController {
             this.cleanupTimeoutMs,
           );
         } catch {
-          disconnectFailed = true;
+          // The remote link may already be down.
         } finally {
           this.removeDeviceListeners(device);
         }
 
-        if (forgetDevice || disconnectFailed) {
+        if (forgetDevice) {
           await this.forgetDevice(adapter, device);
         }
       }
@@ -547,7 +567,7 @@ export class SleepysBedController {
         `Stale Bluetooth GATT connection detected (${error.message}); reconnecting now.`,
       );
 
-      await this.cleanupConnection({ forgetDevice: true });
+      await this.cleanupConnection({ forgetDevice: missingBluetoothObject(error) });
       await this.ensureConnected();
     })();
 
@@ -611,7 +631,7 @@ export class SleepysBedController {
         // The original failure was a stale BLE link. Even when its command
         // has expired, restore connectivity without replaying the command.
         if (!this.stopping) {
-          await this.cleanupConnection({ forgetDevice: true });
+          await this.cleanupConnection({ forgetDevice: missingBluetoothObject(error) });
           this.scheduleReconnect();
         }
         throw validationError;
@@ -923,6 +943,12 @@ export class SleepysBedController {
           `Queued ${zone} ${value}% while ${this.motorZone} is moving to ${this.motorTarget}%.`,
         );
 
+        this.pendingMotorCommands.get(zone)?.reject?.(new Error('Motor target superseded'));
+        if (options.waitForTransmission) {
+          return new Promise((resolve, reject) => {
+            this.pendingMotorCommands.set(zone, { value, expiresAt, resolve, reject });
+          });
+        }
         this.pendingMotorCommands.set(zone, { value, expiresAt });
 
         return {
@@ -1042,8 +1068,10 @@ export class SleepysBedController {
         this.pendingMotorCommands.delete(zone);
 
         try {
-          await this.set(zone, request.value, { expiresAt: request.expiresAt });
+          const result = await this.set(zone, request.value, { expiresAt: request.expiresAt });
+          request.resolve?.(result);
         } catch (error) {
+          request.reject?.(error);
           if (!this.stopping) {
             this.log.warn(
               `Failed to send queued ${zone} ${request.value}%: ${error.message}`,
@@ -1130,6 +1158,9 @@ export class SleepysBedController {
       this.motorReleaseTimer = null;
     }
 
+    for (const request of this.pendingMotorCommands.values()) {
+      request.reject?.(new Error('Controller is stopping'));
+    }
     this.pendingMotorCommands.clear();
     this.pendingLightCommands.clear();
     this.releaseMotor('shutdown');

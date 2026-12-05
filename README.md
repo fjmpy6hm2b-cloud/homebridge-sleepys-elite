@@ -8,14 +8,14 @@ Unofficial Homebridge dynamic-platform plugin for Sleepy's Elite / BOX25 adjusta
 
 - Head, feet, and lumbar position control
 - Under-bed light on/off, 0–100% brightness, and full RGB color control
-- Persistent Bluetooth connection with an hourly lightweight connection check, stale-session detection, bounded reconnect backoff, and one-shot command retry
+- Automatic reconnect on a Bluetooth disconnect, with an hourly fallback connection check, stale-session detection, bounded reconnect backoff, and one-shot command retry
 - Hard timeouts for discovery, connection, GATT setup, command writes, and cleanup so stalled BlueZ calls cannot block recovery
 - Serialized Bluetooth writes, stale-device removal, and full D-Bus session cleanup on reconnect
 - Physical-remote position, light-power, and RGB color updates reflected in HomeKit
 - Debounced slider commands
 - Queued motor requests with one motor movement at a time
 - Latest lighting requests retained for up to two minutes during Bluetooth recovery; OFF cancels older brightness/color requests
-- Motor requests expire after 15 seconds if they have not been transmitted, including queued requests
+- Motor position requests expire after 15 seconds, including queued requests. HomeKit motor OFF requests expire after two seconds.
 - Native Node.js Bluetooth over BlueZ/D-Bus
 - No Python, virtual environment, or Bleak setup
 
@@ -38,6 +38,8 @@ No Python setup is required.
 - **Name:** HomeKit accessory name.
 - **Bed Bluetooth Name Prefix:** defaults to `Star25`.
 - **Bluetooth Debug Logging:** defaults to off. Enable it and restart the child bridge to show scan durations, connection/setup failures, reconnect delays, and lighting replay in the normal Homebridge log. This does not send diagnostic commands to the bed.
+
+HomeKit gets a communication error if an OFF write cannot be confirmed within two seconds. A light OFF can still be delivered during its recovery window. An unsent motor OFF expires at the two-second deadline.
 
 Discovery failures (`Sleepy's Elite not found` / `Device not found`) receive one immediate reconnect-and-retry, like stale GATT failures. If lighting still fails, the latest power, brightness, and color requests can be replayed after background recovery within two minutes of the original request. Later requests replace older requests; turning the light off also cancels older commands that could turn it back on. Requests are discarded at shutdown. Motor requests are never retained for delayed background replay beyond their 15-second transmission window.
 

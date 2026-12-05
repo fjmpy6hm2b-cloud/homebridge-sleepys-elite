@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
 
+const HOMEKIT_WRITE_TIMEOUT_MS = 2000;
+
 export class SleepysElitePlatformAccessory {
   constructor(platform, accessory) {
     this.platform = platform;
@@ -180,14 +182,17 @@ export class SleepysElitePlatformAccessory {
 
         if (zone === 'led') {
           if (on) this.queueLightUpdate({ turnOn: true });
-          else await this.requestLightOff();
+          else await this.waitForHomeKitWrite(this.requestLightOff());
           return;
         }
 
         if (!on) {
           this.cancelDebounce(zone);
+          await this.waitForHomeKitWrite(this.sendSet(zone, 0, {
+            expiresAt: Date.now() + HOMEKIT_WRITE_TIMEOUT_MS,
+            waitForTransmission: true,
+          }));
           this.values[zone] = 0;
-          await this.sendSet(zone, 0);
         }
       });
 
@@ -211,7 +216,7 @@ export class SleepysElitePlatformAccessory {
             this.rememberLightBrightness(this.values.led);
           }
 
-          this.values.led = position;
+          if (position > 0) this.values.led = position;
 
           // Report the actual BOX25 brightness step back to HomeKit so
           // the slider settles on 17/33/50/67/83/100 instead of showing
@@ -222,7 +227,7 @@ export class SleepysElitePlatformAccessory {
               .updateValue(position);
           }
 
-          if (position === 0) await this.requestLightOff();
+          if (position === 0) await this.waitForHomeKitWrite(this.requestLightOff());
           else this.queueLightUpdate({ brightness: position });
         } else {
           this.values[zone] = position;
@@ -358,6 +363,20 @@ export class SleepysElitePlatformAccessory {
     }
   }
 
+  async waitForHomeKitWrite(operation) {
+    let timer;
+    try {
+      await Promise.race([operation, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Bluetooth write timed out')), HOMEKIT_WRITE_TIMEOUT_MS);
+      })]);
+    } catch {
+      const { HapStatusError, HAPStatus } = this.api.hap;
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async requestLightOff() {
     if (this.shuttingDown) return;
     this.cancelLightUpdate();
@@ -371,8 +390,7 @@ export class SleepysElitePlatformAccessory {
 
     const requestId = ++this.lightPowerRequestId;
     if (!this.bed) {
-      this.log.debug('Ignored light off because Bluetooth is unavailable.');
-      return;
+      throw new Error('Bluetooth unavailable');
     }
     const operation = (async () => {
       try {
@@ -386,6 +404,7 @@ export class SleepysElitePlatformAccessory {
         this.services.led.getCharacteristic(this.Characteristic.Brightness).updateValue(0);
       } catch (error) {
         this.log.warn(`Failed to turn light off: ${error.message}`);
+        throw error;
       }
     })();
     this.lightOffPromise = operation;
@@ -488,7 +507,7 @@ export class SleepysElitePlatformAccessory {
     }, delayMs);
   }
 
-  async sendSet(zone, value) {
+  async sendSet(zone, value, options) {
     const finalValue = Math.max(
       0,
       Math.min(100, Math.round(Number(value))),
@@ -505,6 +524,7 @@ export class SleepysElitePlatformAccessory {
     }
 
     if (!this.bed) {
+      if (options?.waitForTransmission) throw new Error('Bluetooth unavailable');
       this.log.debug(
         `Ignored ${zone} ${finalValue}% because Bluetooth is unavailable.`,
       );
@@ -512,7 +532,7 @@ export class SleepysElitePlatformAccessory {
     }
 
     try {
-      const result = await this.bed.set(zone, finalValue);
+      const result = await this.bed.set(zone, finalValue, options);
 
       if (result?.sent !== false) {
         this.lastSent[zone] = finalValue;
@@ -522,6 +542,7 @@ export class SleepysElitePlatformAccessory {
       }
     } catch (error) {
       this.log.warn(`Failed to set ${zone} to ${finalValue}%: ${error.message}`);
+      if (options?.waitForTransmission) throw error;
     }
   }
 

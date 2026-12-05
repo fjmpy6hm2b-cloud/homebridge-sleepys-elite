@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.9 — 2026-12-05
+
+- Reconnect on an unexpected Bluetooth disconnect and keep the BlueZ device record through transient failures.
+- Continue scanning when an unrelated Bluetooth device disappears mid-scan.
+- Report a HomeKit communication failure within two seconds for unconfirmed OFF commands. Lighting retains its recovery window; untransmitted motor OFF requests expire at the HomeKit deadline.
+
 ## 1.2.8 — 2026-10-14
 
 - Combine related HomeKit power, color, and brightness updates over a 700 ms window so an explicit brightness replaces the remembered startup brightness.

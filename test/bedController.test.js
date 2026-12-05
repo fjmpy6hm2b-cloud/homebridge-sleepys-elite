@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 
 import { SleepysBedController } from '../bedController.js';
 
@@ -948,4 +949,59 @@ test('an expired motor write failure still starts background connection recovery
   assert.equal(controller.connected, false);
   assert.equal(controller.motorBusy, false);
   assert.equal(controller.pendingMotorCommands.size, 0);
+});
+
+test('disappearing neighbours do not hide the bed, but adapter errors propagate', async () => {
+  const controller = new SleepysBedController(log);
+  controller.ensureBluetooth = async () => {};
+  const bed = { getName: async () => 'Star25-test' };
+  let reason = 'Device not found';
+  controller.adapter = {
+    isDiscovering: async () => true,
+    devices: async () => ['neighbour', 'bed'],
+    getDevice: async (id) => {
+      if (id === 'neighbour') throw new Error(reason);
+      return bed;
+    },
+  };
+  assert.equal(await controller.findDevice(), bed);
+  reason = 'Adapter unavailable';
+  await assert.rejects(controller.findDevice(), /Adapter unavailable/);
+});
+
+test('keeps the BlueZ record after an ordinary setup timeout even if already disconnected', async () => {
+  const controller = new SleepysBedController(log);
+  const forgotten = [];
+  controller.forgetDevice = async (...args) => forgotten.push(args);
+  controller.connectOnce = async () => {
+    controller.device = { disconnect: async () => { throw new Error('NotConnected'); } };
+    throw new Error('Bluetooth GATT initialization timed out');
+  };
+  await assert.rejects(controller.ensureConnected(), /timed out/);
+  assert.equal(forgotten.length, 0);
+});
+
+test('unexpected disconnect cleans up and schedules exactly one reconnect', async () => {
+  const controller = new SleepysBedController(log);
+  const device = new EventEmitter();
+  const characteristic = Object.assign(new EventEmitter(), {
+    writeValueWithResponse: async () => {}, startNotifications: async () => {}, stopNotifications: async () => {},
+  });
+  Object.assign(device, {
+    getName: async () => 'Star25-test', connect: async () => {},
+    disconnect: async () => device.emit('disconnect'),
+    gatt: async () => ({ getPrimaryService: async () => ({ getCharacteristic: async () => characteristic }) }),
+  });
+  controller.findDevice = async () => device;
+  let retries = 0;
+  controller.scheduleReconnect = () => { retries++; };
+  await controller.connectOnce();
+  device.emit('disconnect');
+  await nextTurn();
+  assert.equal(controller.connected, false);
+  assert.equal(controller.tx, null);
+  assert.equal(retries, 1);
+  await controller.connectOnce();
+  await controller.shutdown();
+  assert.equal(retries, 1);
 });

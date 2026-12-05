@@ -54,6 +54,7 @@ function createLightAccessory() {
   const controller = Object.create(SleepysElitePlatformAccessory.prototype);
 
   Object.assign(controller, {
+    api: { hap: { HapStatusError: Error, HAPStatus: { SERVICE_COMMUNICATION_FAILURE: -70402 } } },
     Service: { Lightbulb: 'Lightbulb' },
     Characteristic,
     accessory: {
@@ -198,7 +199,7 @@ test('OFF cancels a pending lighting update even if Bluetooth cannot send OFF', 
   controller.bed = {
     async setLightPower() { throw new Error('Device not found'); },
   };
-  await lightService.getCharacteristic(Characteristic.On).setter(false);
+  await assert.rejects(lightService.getCharacteristic(Characteristic.On).setter(false), /-70402/);
   assert.equal(controller.lightUpdateTimer, null);
   assert.equal(controller.pendingLightUpdate, null);
   assert.equal(controller.requestedLightPower, false);
@@ -415,7 +416,7 @@ test('OFF after a failed grouped startup cancels retained RGB and brightness', a
   await set('Brightness', 83);
   await controller.flushLightUpdate();
   await bed.writeQueue;
-  await set('On', false);
+  await assert.rejects(set('On', false), /-70402/);
   assert.deepEqual([...bed.pendingLightCommands.keys()], ['power']);
   bed.ensureConnected = async () => {
     bed.tx = { async writeValueWithoutResponse(frame) { writes.push(frame.toString('hex')); } };
@@ -432,4 +433,39 @@ test('shutdown cancels a lighting target still waiting to be grouped', async (t)
   t.mock.timers.tick(1000);
   assert.deepEqual(writes, []);
   assert.equal(controller.pendingLightUpdate, null);
+});
+
+for (const type of ['On', 'Brightness']) {
+  test(`slow light OFF via ${type} returns a HomeKit error at the deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { controller, lightService } = createLightAccessory();
+    controller.lightOn = true;
+    controller.values.led = 33;
+    let finish;
+    controller.bed = { setLightPower: () => new Promise((resolve) => { finish = resolve; }) };
+    const response = lightService.getCharacteristic(Characteristic[type]).setter(type === 'On' ? false : 0);
+    const checked = assert.rejects(response, /-70402/);
+    t.mock.timers.tick(2000);
+    await checked;
+    assert.equal(controller.values.led, 33);
+    finish({ sent: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(controller.values.led, 0);
+  });
+}
+
+test('queued motor OFF expires at the HomeKit deadline without a late movement', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { controller, bed, writes, lightService } = createConnectedLight();
+  controller.createZone('Head', 'head');
+  controller.values.head = 75;
+  bed.motorBusy = true;
+  const response = lightService.getCharacteristic(Characteristic.On).setter(false);
+  const checked = assert.rejects(response, /-70402/);
+  t.mock.timers.tick(2000);
+  await checked;
+  bed.releaseMotor('timeout');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.values.head, 75);
+  assert.deepEqual(writes, []);
 });
